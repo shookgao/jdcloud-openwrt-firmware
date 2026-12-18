@@ -7,6 +7,7 @@
 #   1. 网口 MAC 原厂化 (上游缺少 MAC 分配, 缺失则每次开机随机生成)
 #   2. argon 默认主题 + 青绿配色 (#009688) + 加载/保存弹窗跟随主题色
 #   3. apk 源修正 (官方包仓库无 video feed, 注释该源避免 apk 报错)
+#   4. 启动项页面显示修正 (三个 NSS 启动脚本不显示; 雅典娜 athena-led 翻译覆盖"已启用")
 # 用法: ./Scripts/inject.sh <源码目录>
 
 set -euo pipefail
@@ -48,13 +49,13 @@ grep -q "define Device/jdcloud_re-cs-02" "$IMK" || die "源码树缺少 jdcloud_
 grep -q "define Device/jdcloud_re-ss-01" "$IMK" || die "源码树缺少 jdcloud_re-ss-01 定义"
 grep -q "link_nn6000" "$IPQWIFI" || die "源码树缺少 link_nn6000 BDF 注册"
 
-echo "==> [1/3] 注入网口 MAC 原厂化 (02_network 的 MAC 分配 case)"
+echo "==> [1/4] 注入网口 MAC 原厂化 (02_network 的 MAC 分配 case)"
 NET="$BF/etc/board.d/02_network"
 # 02_network 有两个 case (网口划分 + MAC 分配), alfa 锚点各出现一次,
 # 取第 2 次命中 MAC 分配 case; 若误插网口划分 case 会导致接口定义缺失
 insert_before_nth "	alfa-network,ap120c-ax)" 2 "$DEV/patches/net.ins.mac.before" "$NET"
 
-echo "==> [2/3] 注入 argon 默认主题、配色与加载弹窗样式"
+echo "==> [2/4] 注入 argon 默认主题、配色与加载弹窗样式"
 UCID="$BF/etc/uci-defaults"
 mkdir -p "$UCID"
 cat > "$UCID/99-jdcloud-argon" <<'EOF'
@@ -91,7 +92,7 @@ for f in $(find "$SRC/feeds/luci/themes/luci-theme-argon" -type f -name '*.css' 
 	printf '%s\n' "$CSS_SNIP" >> "$f"
 done
 
-echo "==> [3/3] 注入 apk 源修正 (uci-defaults)"
+echo "==> [3/4] 注入 apk 源修正 (uci-defaults)"
 cat > "$UCID/99-jdcloud-apk" <<'EOF'
 # ImmortalWrt 官方包仓库不含 video feed, 注释该源避免 apk 报错;
 # 需要时去掉行首 # 即可。兼容 repositories 与 repositories.d 两种布局
@@ -99,6 +100,49 @@ for f in /etc/apk/repositories /etc/apk/repositories.d/*; do
 	[ -f "$f" ] && sed -i 's|^https.*/video/packages.adb.*|#&|' "$f"
 done
 EOF
+
+echo "==> [4/4] 修正启动项页面的两处显示问题"
+# (a) qca-nss-ecm / qca-nss-pbuf / qca-nss-netlink 的 START= 写在十几行版权注释之后,
+#     系统的启动项列表 (ubus rc list) 只扫脚本开头几行, 解析不到优先级就不显示在
+#     LuCI「启动项」里 (rc.d 链接在, 开机照常执行)。把 START= 行上移到 shebang 下一行
+NSS_INITS=(
+	"$SRC/package/qca-nss/qca-nss-ecm/files/qca-nss-ecm.init"
+	"$SRC/package/qca-nss/qca-nss-clients/files/qca-nss-netlink.init"
+	"$SRC/package/kernel/mac80211/files/qca-nss-pbuf.init"
+)
+lift_start() {
+	local file="$1" start n before after
+	start="$(grep -m1 '^START=' "$file")" || die "找不到 START= 行: $file"
+	n="$(grep -n -m1 '^START=' "$file" | cut -d: -f1)"
+	[ "$(head -n 1 "$file")" = "#!/bin/sh /etc/rc.common" ] || die "首行不是 shebang: $file"
+	[ "$n" -gt 2 ] || { echo "  无需上移: $(basename "$file")"; return 0; }
+	# 除 START 行外的内容必须逐字节不变, 移动前后各取一次校验和
+	before="$(grep -v '^START=' "$file" | cksum)"
+	# 经临时文件中转再写回原文件 (不用 mv 覆盖), 保留源码树里的可执行位
+	awk -v s="$start" -v n="$n" 'NR == 1 { print; print s; next } NR == n { next } { print }' \
+		"$file" > "$file.tmp" && cat "$file.tmp" > "$file" && rm -f "$file.tmp"
+	after="$(grep -v '^START=' "$file" | cksum)"
+	[ "$before" = "$after" ] || die "上移 START 改动了其余内容: $file"
+	echo "  START 上移: $(basename "$file") (第 $n 行 -> 第 2 行, $start)"
+}
+for f in "${NSS_INITS[@]}"; do
+	[ -f "$f" ] || die "源码树缺少 NSS 启动脚本 (上游结构已变): $f"
+	lift_start "$f"
+done
+
+# (b) 雅典娜专属插件 athena-led 的中文翻译把通用词 Enabled 译成"启用", LuCI 会把同语言的
+#     全部翻译文件合并, 于是覆盖了基础包的"已启用" (另两台没有此插件, 显示正常)。
+#     改成与基础包一致; 上游若移除该插件则跳过
+ATHENA_PO="$SRC/package/emortal/luci-app-athena-led/po/zh_Hans/athena-led.po"
+if [ -f "$ATHENA_PO" ]; then
+	awk '
+		prev !~ /^msgctxt/ && /^msgid "Enabled"/ { hit = 1 }
+		hit && /^msgstr "/ { print "msgstr \"已启用\""; hit = 0; next }
+		{ print }
+		{ prev = $0 }' "$ATHENA_PO" > "$ATHENA_PO.tmp" && mv "$ATHENA_PO.tmp" "$ATHENA_PO"
+else
+	echo "  未找到 athena-led 翻译文件, 跳过"
+fi
 
 echo "==> 注入完成, 自检:"
 ok=1
@@ -114,5 +158,12 @@ check "$BF/etc/uci-defaults/99-jdcloud-argon" '#009688'
 check "$BF/etc/uci-defaults/99-jdcloud-apk" 'video/packages.adb'
 grep -rq --include='*.css' 'jdcloud' "$SRC/feeds/luci/themes/luci-theme-argon" 2>/dev/null \
 	|| { echo "  缺失: 弹窗样式注入 (feeds/luci css)"; ok=0; }
+for f in "${NSS_INITS[@]}"; do
+	head -n 2 "$f" | grep -q '^START=' || { echo "  缺失: START 未上移 (@$f)"; ok=0; }
+done
+if [ -f "$ATHENA_PO" ]; then
+	grep -A1 '^msgid "Enabled"$' "$ATHENA_PO" | grep -q 'msgstr "已启用"' \
+		|| { echo "  缺失: athena-led 翻译修正 ($ATHENA_PO)"; ok=0; }
+fi
 
 [ "$ok" = 1 ] && echo "==> 全部注入项校验通过" || { echo "==> 注入校验失败" >&2; exit 1; }

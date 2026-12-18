@@ -1,75 +1,106 @@
-# OpenWRT-CI-MINI
+# jdcloud-openwrt-firmware
 
-为 **京东云雅典娜 (RE-CS-02)**、**京东云 (RE-SS-01)**、**连我 NN6000 v2** 三台
-高通 IPQ6000 路由器定制的 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt)
-固件云编译仓库。只编译这三台设备, 只用官方源码包, 全自动跟随上游更新。
+为 **京东云雅典娜 (RE-CS-02)**、**京东云亚瑟 (RE-SS-01)**、**连我 NN6000 v2** 三台
+高通 IPQ6000/IPQ6010 路由器定制的 ImmortalWrt 固件云编译仓库，带 NSS 硬件加速
+（无线 NAT 走 NPU，不占 CPU）。
 
-参考并精简自 [VIKINGYFY/OpenWRT-CI](https://github.com/VIKINGYFY/OpenWRT-CI)。
+源码使用 [VIKINGYFY/immortalwrt](https://github.com/VIKINGYFY/immortalwrt) 的 NSS 平台层
+（内核 6.18，含 qca-nss-drv / ECM 与无线 NSS 卸载），三台设备由上游原生支持，
+f2fs 配置持久化也是上游默认自带。
 
 ## 方案说明
 
-上游使用 immortalwrt **openwrt-25.12 稳定分支** (内核 6.12, 只收 bugfix)。
-这三台设备 25 年底才进入 immortalwrt 主线, 稳定分支尚未收录, 因此本仓库把
-它们的设备支持文件 (设备树、固件定义、网口/校准/升级脚本) 锁定在 `Device/`
-目录, 由 CI 在每次编译时自动注入到稳定分支源码树中。
-
-- 设备树按稳定分支的内核 6.12 网络架构 (EDMA/`&dp` 写法) 重写,
-  来源为 immortalwrt master (内核 6.18) 的官方设备定义
-- 无线校准数据 (board-2.bin) 稳定分支锁定的官方固件库已包含, 直接复用
-- 不从任何第三方 GitHub 仓库拉取插件或补丁 (原仓库最大的不稳定来源)
+- **锁定源码，不自动跟随上游。** 只手动触发编译。升级 = 先 diff 上游新提交，
+  只挑 NSS/无线相关的，确认后修改 `UPSTREAM_COMMIT` 再手动触发。
+- **只叠加自己的修正，其余全部用上游原味代码。** 修正项都写在 `Scripts/inject.sh`，
+  编译时自动注入并自检：
+  1. 网口 MAC 原厂化（上游缺少 MAC 分配，否则每次开机随机生成 MAC）
+  2. argon 默认主题、青绿配色 (#009688)、加载/保存弹窗跟随主题色
+  3. apk 源修正（注释掉官方源里不存在的 video feed）
+  4. 启动项页面显示修正（三个 NSS 启动脚本不显示；雅典娜 athena-led 插件的
+     翻译把“已启用”覆盖成“启用”）
+- **每台设备单独编译。** 三台的无线板卡数据包 (BDF) 互斥（都提供 board-2.bin），
+  混在一起编译会丢 BDF，刷机后无线失效。
+- **编译期自检。** 产物的 manifest 必须包含本机 BDF 包和 `kmod-qca-nss-ecm`，
+  缺任何一个直接判定编译失败，不让有缺陷的固件发布出去。
 
 ## 使用
 
-1. 推送到你的 GitHub 公开仓库 (Actions 对公开仓库免费, 私有仓库时长会不够用)
-2. 无需任何操作: 每天北京时间 06:00 自动检查上游, 有新提交才编译并发布 Release
-3. 想立即编译: Actions → Build → Run workflow (可勾选"强制编译")
+1. 推送到你的 GitHub **公开**仓库（私有仓库的 Actions 时长额度不够用）
+2. Actions → Build → Run workflow 手动触发。三台并行，约 45 分钟；
+   更换源码基线后的第一轮约 2 小时
+3. 固件在 Release 页面下载，标题形如 `ImmortalWrt-NSS v0.2.0 (87b57bf, 20261218)`
+4. 已刷过 ImmortalWrt 的机器用 `*-squashfs-sysupgrade.bin` 保留配置升级；
+   从原厂系统刷入用 `*-factory.bin`（需要第三方 U-Boot，教程见恩山论坛）
 
-固件在 Release 页面下载, 刷机用 `*-squashfs-sysupgrade.bin` (tar 格式)。
-从原厂系统刷入需先刷各机型对应的第三方 U-Boot, 教程见恩山论坛。
+## 版本号
+
+版本号写在 `.github/workflows/build.yml` 的 `FW_VERSION`，随 Release 标题发布：
+
+- 修复 BUG：末位加 1（0.2.0 → 0.2.1）
+- 增加功能：倒数第二位加 1，末位清零（0.2.1 → 0.3.0）
 
 ## 目录结构
 
 ```
 .github/workflows/
-  build.yml        编译流水线: 检查上游 → 注入设备 → 编译 → 发 Release
+  build.yml        编译流水线: 拉取锁定版本源码 → 注入修正 → 编译 → 自检 → 发 Release
   cleanup.yml      每周清理旧 Release, 只保留最近 5 个
 Config/
   DEVICES.txt      平台与设备清单 (增删编译机型改这里)
   COMMON.txt       通用软件配置 (luci 中文、USB 存储文件系统、kmod-tun 等)
-Device/
-  dts/             三台设备的设备树 (锁定, 基于 25.12 内核 6.12 适配)
-  base-files/      bootconfig.sh (京东系 eMMC 双分区辅助库, 取自上游)
-  patches/         注入到源码树的文本片段 (镜像定义、网口、校准、升级)
 Scripts/
-  inject.sh        注入器: 把 Device/ 全部内容打进上游源码树, 带自检
+  inject.sh        注入器: 把上述四项修正打进上游源码树, 带自检
+Device/
+  patches/net.ins.mac.before   网口 MAC 原厂化片段 (注入 02_network 的 MAC 分配段)
 ```
 
 ## 常见改动
 
-**换插件/加配置**: 编辑 `Config/COMMON.txt`, 按 `.config` 格式加一行
-`CONFIG_PACKAGE_名字=y`。**只能用官方 feeds 里存在的包名**, 可在
+**加软件包**：编辑 `Config/COMMON.txt`，按 `.config` 格式加一行
+`CONFIG_PACKAGE_名字=y`。只能用官方 feeds 里存在的包名，可在
 [固件选择器](https://firmware-selector.immortalwrt.org/) 搜包名确认。
-普通软件包其实不用编进固件——刷好机后 `opkg update && opkg install` 即可;
-只有内核模块 (kmod-*) 和少数依赖才建议编入。
+普通软件包不必编进固件，刷机后 `apk add` 即可；只有内核模块 (kmod-*) 和
+少数依赖才建议编入。
 
-**换上游分支**: 编辑 `.github/workflows/build.yml` 里的 `UPSTREAM_BRANCH`。
+**加自己的修正**：在 `Scripts/inject.sh` 里加一步，并在末尾的自检里加上对应的检查。
+改完务必在本地用上游源码跑一遍注入，复核产物位置。
 
-**同步设备支持**: 设备文件已锁定, 上游修复不会自动跟进。若某天上游
-master 对这几台设备有 bug 修复, 对照 `Device/patches/` 里的片段手动更新,
-或在 immortalwrt master 收录这些文件的下一个稳定分支发布后整体移除移植层。
+## 升级上游
+
+上游有两条分支，方向不同，别选错：
+
+| 分支 | 内容 | 现状 (2026-12) |
+| --- | --- | --- |
+| `main` | 高通专用，满血 NSS 驱动。本仓库走的是这条路线 | 2026-10-15 起停更 |
+| `owrt`（默认分支） | 多平台通用，满血 PPE 驱动：有线走开源 PPE 驱动，无线走作者自研的小驱动 | 活跃，但没有 IPQ60xx 的测试数据 |
+
+- **升 `main`**：改 `UPSTREAM_COMMIT` 即可，注入脚本兼容。
+- **升 `owrt`**：没有 `kmod-qca-nss-ecm`，`02_network` 里的注入锚点也变了，
+  需要先重写 `build.yml` 的 NSS 自检和 `inject.sh` 的 MAC 注入，并实机验证加速效果。
+
+**关于当前锁定的提交**：`87b57bf` 已不属于上游任何分支（作者重写过历史），
+上游随时可能回收它。同一提交已备份在
+[shookgao/immortalwrt](https://github.com/shookgao/immortalwrt) 的 `nss-lock-87b57bf`
+分支。万一 CI 在“拉取上游源码”一步报找不到提交，把 `UPSTREAM_REPO` 改成
+`https://github.com/shookgao/immortalwrt` 即可继续编译。
 
 ## 排错
 
-- 编译失败: 先看 Actions 日志是在"注入"还是"编译"步骤。
-  注入失败说明稳定分支结构变动 (sed/awk 锚点失配), 需要更新 `Scripts/inject.sh`
-  的锚点; 编译失败大概率是上游当天自身问题, 隔天重跑即可
-- 上游连续多天编译失败时的兜底: 手动 Run workflow 强制重试,
-  或临时把 `UPSTREAM_BRANCH` 换成上一次成功的 tag (形如 `v25.12.x`)
+- **编译失败**：先看 Actions 日志卡在哪一步。
+  “注入自有修正”失败，说明上游结构和注入脚本的假设不符（锚点、文件路径），
+  按日志提示更新 `Scripts/inject.sh`；编译阶段失败，说明锁定版本自身有问题，
+  重跑即可复现。
+- **“无线板卡与 NSS 组件自检”失败**：这是故意拦下的，不要绕过。缺 BDF 会没有无线，
+  缺 NSS 会失去硬件加速。
+- **启动项页面**（系统 → 启动项）：“已启用”只表示**开机自启**，不等于服务当前正在运行。
+  要确认实际状态，SSH 执行 `ubus call rc list`（看自启与优先级）和
+  `ubus call service list '{"name":"服务名"}'`（看是否在运行）。
+- **重启后配置丢失**：说明 overlay 退化成了内存文件系统，执行 `mount | grep overlay`，
+  正常应看到 `/overlay` 是 f2fs。原因是缺少 `kmod-fs-f2fs` 与 `f2fs-tools`。
 
 ## 已知限制
 
-- 京东云雅典娜的 2.5G WAN 口按稳定分支现有的 QCA8081 驱动模式 (sgmii) 编写,
-  首次实测若协商不到 2.5G 速率, 欢迎反馈
-- 网口 MAC 地址沿用稳定分支 eMMC 设备的默认分配方式, 与原厂 MAC 可能不同
-- 首次刷入属于跨系统迁移, 刷机前务必确认设备已刷入第三方 U-Boot,
+- 雅典娜 2.5G WAN 口的驱动配置沿用上游，本仓库未单独验证协商速率
+- 首次刷入属于跨系统迁移，刷机前务必确认设备已刷入第三方 U-Boot，
   以便刷失败时可以从 U-Boot Web 页面恢复

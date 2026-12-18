@@ -3,8 +3,8 @@
 #       与无线 NSS 卸载), 三台设备原生支持, f2fs 持久化层默认自带
 # 策略: 锁定源码 commit (不自动跟随上游)。升级 = 修改 UPSTREAM_COMMIT 后手动触发,
 #       验证通过即为新 known-good; 旧 commit 号可随时回退。
-# 注入: 仅叠加我们独有三项 — MAC 原厂化 / argon 主题与弹窗配色 / apk 源修正
-#       (见 Scripts/inject.sh), 其余全部使用上游原味代码。
+# 注入: 仅叠加我们独有四项 — MAC 原厂化 / argon 主题与弹窗配色 / apk 源修正 /
+#       启动项页面显示修正 (见 Scripts/inject.sh), 其余全部使用上游原味代码。
 
 name: Build
 
@@ -17,6 +17,11 @@ env:
   # 对应其发布版 IPQ60XX-WIFI-YES-VIKINGYFY-main-26.09.19-09.07.56,
   # 完整 CI 构建 + 社区验证。升级前先 diff 上游新提交, 只挑 NSS/无线相关的动。
   UPSTREAM_COMMIT: "87b57bffcc954cfa3de9516eaee8524289f99d18"
+  # 该提交已被上游强推重写、不属于任何分支 (漂浮提交)。备份在 fork 的
+  # nss-lock-87b57bf 分支 (https://github.com/shookgao/immortalwrt), 同一 SHA;
+  # 上游回收后把 UPSTREAM_REPO 指到该 fork 即可继续编译
+  # 本仓库固件版本号, 显示在 Release 标题: 修 BUG 末位 +1; 加功能倒数第二位 +1、末位清零
+  FW_VERSION: "0.2.0"
 
 permissions:
   contents: write
@@ -220,6 +225,7 @@ jobs:
         run: |
           DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
           TAG="auto-${DATE}-${UP_SHA:0:7}"
+          TITLE="ImmortalWrt-NSS v${FW_VERSION} (${UP_SHA:0:7}, $DATE)"
           NOTES="$(cat <<'EOF'
           自动编译, 基于 VIKINGYFY/immortalwrt NSS 平台 (内核 6.18, NSS 全加速)。
 
@@ -229,6 +235,7 @@ jobs:
           EOF
           )"
           NOTES="$NOTES
+          固件版本: v${FW_VERSION}
           设备: 京东云雅典娜 RE-CS-02 / 京东云 RE-SS-01 / 连我 NN6000 v2
           源码锁定: ${UP_SHA}"
           # 同日同源重编时旧 Release 已存在: 先删旧再建; 仍失败则向已有
@@ -236,13 +243,12 @@ jobs:
           gh release delete "$TAG" --yes --cleanup-asset || echo "(无旧 Release 或删除跳过)"
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" || echo "(tag 不存在或已删除)"
           if gh release create "$TAG" output/* \
-              --title "ImmortalWrt-NSS (${UP_SHA:0:7}, $DATE)" \
+              --title "$TITLE" \
               --notes "$NOTES" \
               --latest; then
             echo "==> Release 创建成功"
           else
             echo "==> create 失败, 改为向已有 Release 覆盖上传"
             gh release upload "$TAG" output/* --clobber
-            gh release edit "$TAG" --latest \
-              --title "ImmortalWrt-NSS (${UP_SHA:0:7}, $DATE)" --notes "$NOTES"
+            gh release edit "$TAG" --latest --title "$TITLE" --notes "$NOTES"
           fi
